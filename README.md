@@ -4,12 +4,12 @@ A pixel-art terminal dashboard for your [Boat](https://boat.dev) sandbox VMs. Ea
 
 - Running ships raise their sails, and their crew wear the colours of the agent at work (Claude, Codex, …).
 - Idle ships furl their sails.
-- Stopping a VM fires a cannonball from the shore and sinks the ship into a graveyard under the water.
+- Stopping a VM fires a cannonball at it, and the ship sinks into a graveyard under the water.
 - Resuming a VM floats its ship back up.
 
 Ship size follows the machine type, and the scene turns to night by your local clock.
 
-![ships](assets/ships-preview.png)
+![boat-fleet in a Rex window](assets/demo.gif)
 
 ## Install
 
@@ -30,11 +30,14 @@ BOAT_FLEET_DEMO=1 boat-fleet     # a made-up fleet, safe to poke at
 | --- | --- |
 | `←` `→` `tab` | choose a ship |
 | `↓` / `k` · `↑` | dive to the graveyard · surface |
-| `⏎` / `d` | open the VM's desktop |
+| `⏎` / `d` | open the VM's desktop in your browser |
+| `e` | the agent's events, in a box (`↑` `↓` scroll) |
+| `i` | the VM's details, in a box |
 | `r` | resume |
 | `s` `s` | stop (cannon) |
 | `x` `x` | delete. This is permanent. |
 | `g` | refresh |
+| `?` | all the keys |
 | `q` | quit |
 
 Environment variables:
