@@ -2,7 +2,7 @@ import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_proces
 import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { createInterface } from "node:readline"
-import { drawShader, type Frame, type Key, matchesShortcut, runApp, split, text, truncate } from "tui"
+import { drawShader, type Frame, type Key, matchesShortcut, runApp, split, text, truncate, wrap } from "tui"
 
 // A pixel-art harbor of your boat sandboxes. Live ones float at sea, sized by machine type; stopped
 // ones lie in a graveyard under the water. Auth and data go through the `boat` CLI, so its login
@@ -24,6 +24,43 @@ const SHIPS: Record<string, Record<Pose, Sprite>> = JSON.parse(readFileSync(`${h
 const SCENES: Record<"above" | "below" | "above_night" | "below_night", { w: number; h: number; px: number[] }> = JSON.parse(
   readFileSync(`${here}/assets/scenes.json`, "utf8"),
 )
+// The beach in the art sweeps out across the bottom of the sea. Below the middle, pull each row's
+// sea leftwards over the sand so the foam line runs down the left in a gentle curve instead. The
+// night art is too dark to find its own shoreline, but it has the day's layout, so both use the day's.
+{
+  const { w, h, px } = SCENES.above
+  const water = (c: number) => (c & 255) > ((c >> 16) & 255) + 30 && ((c >> 16) & 255) < 200
+  const edge = Array.from({ length: h }, (_, y) => {
+    let run = 0
+    for (let x = 0; x < w; x++) {
+      run = water(px[y * w + x]!) ? run + 1 : 0
+      if (run >= 8) return x - 7
+    }
+    return w
+  })
+  const y0 = Math.round(h * 0.62)
+  for (let y = y0 + 1; y < h; y++) if (edge[y]! < edge[y - 1]! || edge[y]! >= w) edge[y] = edge[y - 1]!
+  for (const scene of [SCENES.above, SCENES.above_night]) {
+    for (let y = y0; y < h; y++) {
+      const cap = Math.round(edge[y0]! + (y - y0) * 0.4)
+      if (edge[y]! <= cap) continue
+      const shift = edge[y]! - cap - 2
+      const row = scene.px.slice(y * w, (y + 1) * w)
+      for (let x = cap; x < w; x++) {
+        let src = x + shift
+        if (src >= w) src = edge[y]! + 30 + ((src - w) % Math.max(1, w - edge[y]! - 30)) // wrap round into open sea
+        scene.px[y * w + x] = row[Math.min(w - 1, src)]!
+      }
+      // Grass doesn't run into the sea: a strip of this row's sand before the foam.
+      const sand = row[Math.max(0, edge[y]! - 4)]!
+      for (let x = Math.max(0, cap - 7); x < cap; x++) {
+        const c = scene.px[y * w + x]!
+        const [r, g, b] = [(c >> 16) & 255, (c >> 8) & 255, c & 255]
+        if (g > r + 10 || (b > r && b > 60 && scene === SCENES.above)) scene.px[y * w + x] = sand
+      }
+    }
+  }
+}
 // Where the shore ends on each row of the sea backdrop, in its pixels: the start of the first run of
 // open water from the left. Wave crests out at sea are too short to count as land.
 const SHORE: number[] = (() => {
@@ -134,6 +171,24 @@ let selId = ""
 let lastSea = ""
 let lastDeep = ""
 let message = "loading fleet…"
+/** The box over the harbor, if one is open, and how far the events in it are scrolled back. */
+let panel: "help" | "events" | "details" | null = null
+let scrollBack = 0
+const desktopUrls = new Map<string, string>()
+const HELP: [string, string][] = [
+  ["← → tab", "choose a ship"],
+  ["↓ / k", "dive to the graveyard"],
+  ["↑ / k", "surface"],
+  ["⏎ / d", "open the desktop"],
+  ["e", "events (↑↓ to scroll)"],
+  ["i", "details"],
+  ["r", "resume (raise a wreck)"],
+  ["s s", "stop (fire a cannonball)"],
+  ["x x", "delete, for good"],
+  ["g", "refresh"],
+  ["?", "this help"],
+  ["q", "quit"],
+]
 let confirm: { action: "stop" | "delete"; id: string } | null = null
 let lines: Line[] = []
 let follower: ChildProcess | null = null
@@ -487,14 +542,9 @@ function startMove(id: string, to: Region) {
   moves.set(id, { to, t0: clock, from: lastPos.get(id) ?? null })
 }
 
-// Shots from the shore cannon, explosions, and the planks a deleted ship leaves.
+// Cannonballs fired from behind the camera, explosions, and the planks a deleted ship leaves.
 const shots: { id: string; t0: number; hit: () => void; done?: boolean }[] = []
 const booms: { x: number; y: number; t0: number; big: boolean }[] = []
-/** The shore cannon, on the sand; off screen to the left when the shore isn't shown. */
-const CANNON = () => {
-  const y = Math.round(H * 0.8)
-  return { x: shoreAt(y) > 16 ? shoreAt(y) - 14 : -30, y }
-}
 
 function drawShip(s: Sprite, pose: Pose, x: number, y: number, o: { flip?: boolean; tilt?: number; murk?: number; sink?: boolean; flag?: number }) {
   // Afloat, the keel sits a little under the waterline; on the sand, the hull sinks into it.
@@ -593,16 +643,6 @@ function bubbles(x: number, top: number, s: Sprite, seed: number, many = false) 
   }
 }
 
-function cannon(firedAt: number) {
-  const { x, y } = CANNON()
-  if (x < 0) return
-  const kick = clock - firedAt < 0.25 ? -1 : 0
-  for (let i = 0; i < 7; i++) plot(x + i + kick, y - 3, 0x5b6169)
-  for (let i = 0; i < 7; i++) plot(x + i + kick, y - 2, 0x2a2f36)
-  disc(x + 2, y - 1, 1, 0x6b4220)
-  disc(x + 5, y - 1, 1, 0x6b4220)
-}
-
 function boom(e: (typeof booms)[number]) {
   const a = clock - e.t0
   const seed = Math.round(e.t0 * 1000)
@@ -632,7 +672,6 @@ function boom(e: (typeof booms)[number]) {
 
 let placed: { box: Box; x: number; y: number; top: number; w: number }[] = []
 let pageInfo = ""
-let firedAt = -10
 
 function scene() {
   const sea = seaList()
@@ -719,25 +758,31 @@ function scene() {
     placed.push({ box: b, x: Math.round(x), y: Math.round(y), top, w: sp.w })
   }
 
-  // the shore cannon and what it fires
-  cannon(firedAt)
+  // Cannonballs come from behind the camera: big and close at the bottom of the screen, shrinking
+  // with distance as they arc out to the ship.
   for (const shot of shots) {
     if (shot.done) continue
     const target = placed.find((p) => p.box.id === shot.id)
     const a = (clock - shot.t0) / 1.1
-    const c = CANNON()
+    const sx = W / 2
+    const sy = camY + H + H * 0.15 // just under the bottom edge, where the camera is
     const tx = target ? target.x + target.w / 2 : W * 0.6
     const ty = target ? target.top + (target.y - target.top) * 0.6 : H * 0.5
-    if (a < 0.25) disc(c.x + 8, c.y - 3, 1 + a * 8, 0xd8dde3, 0.8 - a * 3) // muzzle smoke
+    if (a < 0.2) disc(sx, camY + H, H * 0.12 * (1 + a * 4), 0xd8dde3, 0.7 - a * 3.5) // smoke off the muzzle
     if (a >= 1) {
       shot.done = true
       booms.push({ x: tx, y: ty, t0: clock, big: false })
       shot.hit()
       continue
     }
-    const bx = c.x + 8 + (tx - c.x - 8) * a
-    const by = c.y - 3 + (ty - c.y + 3) * a - Math.sin(a * Math.PI) * H * 0.25
-    disc(bx, by, 1, 0x1d2025)
+    // Depth: the ball's apparent size falls off as 1/distance, and so does its screen speed.
+    const z = 1 / (1 + a * 4)
+    const t = (1 - z) / (1 - 1 / 5)
+    const r = Math.max(1, H * 0.16 * z)
+    const bx = sx + (tx - sx) * t
+    const by = sy + (ty - sy) * t - Math.sin(t * Math.PI) * H * 0.12
+    disc(bx, by, r, 0x1d2025)
+    if (r > 2) disc(bx - r * 0.35, by - r * 0.35, r * 0.3, 0x5b6169) // a glint, so it reads as round
   }
   for (let i = shots.length - 1; i >= 0; i--) if (shots[i]!.done) shots.splice(i, 1)
   for (const e of booms) boom(e)
@@ -821,13 +866,19 @@ function view(frame: Frame) {
   if (pageInfo && camY > H * 0.5) text(frame, top!.x + 1, top!.y, ` ${pageInfo} `, { fg: "#cfefff", bg: "#0d3b45" })
 
   // Two lines under the harbor. First: the selected ship, and the keys when there's room.
-  const KEYS = "←→ ship  ↓/k graveyard  ↑ surface  ⏎ desktop  r resume  s stop  x delete  g refresh  q quit"
+  // The keys, most useful first: as many as fit at the right of the two lines.
+  const KEYS = ["[?] help", "[s] stop", "[r] resume", "[⏎] desktop", "[e] events", "[i] details", "[x] delete", "[k] graveyard", "[←→] ship", "[g] refresh", "[q] quit"]
+  let nextKey = 0
+  const keysAt = (y: number, from: number) => {
+    let s = ""
+    while (nextKey < KEYS.length && from + s.length + KEYS[nextKey]!.length + 4 < info!.x + info!.columns) s += (s ? "  " : "") + KEYS[nextKey++]
+    if (s) text(frame, info!.x + info!.columns - s.length - 1, y, s, { fg: "#6b7280" })
+  }
   let used = info!.x + 1
   if (box) {
     used = text(frame, used, info!.y, box.name, { fg: "#ffe14d", bold: true })
     used = text(frame, used + 1, info!.y, truncate(`${box.type} · ${statusOf(box)}`, info!.columns - used - 2), { fg: "#8f8f8f" })
   }
-  if (info!.columns - used > KEYS.length + 3) text(frame, info!.x + info!.columns - KEYS.length - 1, info!.y, KEYS, { fg: "#555a66" })
   // Second: what just happened, else the agent's latest event, else the fleet in numbers.
   if (box) follow(box)
   const last = lines[lines.length - 1]
@@ -837,11 +888,74 @@ function view(frame: Frame) {
     : last && last.kind !== "info"
       ? { s: `${new Date(last.at).toTimeString().slice(0, 5)} ${MARKS[last.kind]} ${last.text}`, fg: COLORS[last.kind] }
       : { s: `${sea} at sea · ${working.size} working · ${boxes.length - sea} in the graveyard`, fg: "#8f8f8f" as const }
-  text(frame, info!.x + 1, info!.y + 1, truncate(second.s, info!.columns - 2), { fg: second.fg })
+  keysAt(info!.y, used)
+  const secondEnd = text(frame, info!.x + 1, info!.y + 1, truncate(second.s, info!.columns - 2), { fg: second.fg })
+  keysAt(info!.y + 1, secondEnd)
+
+  if (panel === "help") drawPanel(frame, "keys", HELP.map(([k, d]) => ({ s: `${k.padEnd(9)}${d}` })), 40)
+  if (panel === "details" && box) drawPanel(frame, box.name, detailsOf(box), 90)
+  if (panel === "events" && box) {
+    const w = Math.min(110, frame.rect.columns - 4)
+    const all = lines.flatMap((l) =>
+      wrap(`${new Date(l.at).toTimeString().slice(0, 5)} ${MARKS[l.kind]} ${l.text}`, w - 4).map((s) => ({ s, fg: COLORS[l.kind] })),
+    )
+    const room = Math.max(1, frame.rect.rows - 6)
+    scrollBack = Math.max(0, Math.min(scrollBack, all.length - room))
+    const end = all.length - scrollBack
+    const title = `${box.name} events${scrollBack ? ` (↑ ${scrollBack} more below)` : ""}`
+    drawPanel(frame, title, all.slice(Math.max(0, end - room), end), w)
+  }
+}
+
+/** A box over the middle of the screen, as wide as its text up to `max`. */
+function drawPanel(frame: Frame, title: string, rows: { s: string; fg?: `#${string}` }[], max: number) {
+  const w = Math.min(frame.rect.columns - 2, Math.max(title.length + 8, ...rows.map((r) => r.s.length + 4)), max)
+  const out = [{ s: `╭─ ${truncate(title, w - 6)} `.padEnd(w - 1, "─") + "╮", fg: "#ffe14d" as const }]
+  for (const r of rows) out.push({ s: `│ ${truncate(r.s, w - 4).padEnd(w - 4)} │`, fg: r.fg ?? "#e8eef5" })
+  out.push({ s: "╰" + "─".repeat(w - 2) + "╯", fg: "#ffe14d" })
+  const x = frame.rect.x + Math.max(0, Math.floor((frame.rect.columns - w) / 2))
+  const y = frame.rect.y + Math.max(0, Math.floor((frame.rect.rows - out.length) / 2))
+  out.forEach((r, i) => text(frame, x, y + i, r.s, { fg: r.fg, bg: "#14203a" }))
+}
+
+function detailsOf(b: Box) {
+  const a = agents.get(b.id)
+  const when = (t: string | null) => (t ? `${new Date(t).toLocaleString()} (${ago(t)} ago)` : "—")
+  const rows: [string, string][] = [
+    ["id", b.id],
+    ["type", b.type],
+    ["state", `${b.state} · ${statusOf(b)}`],
+    ["health", b.health],
+    ["created", when(b.createdAt)],
+    ["stopped", when(b.stoppedAt)],
+    ["auto-stop", b.archiveAfter ? new Date(b.archiveAfter).toLocaleString() : "—"],
+    ["data expired", b.dataExpiredAt ? new Date(b.dataExpiredAt).toLocaleString() : "—"],
+    ["agents", a?.running.length ? a.running.map((h) => harness(h).name).join(", ") + " working" : a?.last ? `idle · last ${harness(a.last).name}` : "—"],
+    ["model", a?.model || "—"],
+    ["desktop", desktopUrls.get(b.id) ?? "press ⏎ to open"],
+  ]
+  return rows.map(([k, v]) => ({ s: `${k.padEnd(13)}${v}` }))
+}
+
+/** `boat desktop` only prints the URL when it isn't on a terminal, as here: open it ourselves. */
+function openDesktop(box: Box) {
+  message = `opening desktop of ${box.name}…`
+  if (DEMO) return void setTimeout(() => (message = `(demo) would open ${box.name}'s desktop`), 500)
+  execFile(BOAT, ["desktop", box.id, "--json"], (err, out, errOut) => {
+    let url = ""
+    try {
+      const j = JSON.parse(out)
+      url = j.viewerUrl ?? j.desktopUrl ?? ""
+    } catch {}
+    if (err || !url) return void (message = `opening desktop failed: ${(errOut || err?.message || "no URL in reply").trim().split("\n").pop()}`)
+    desktopUrls.set(box.id, url)
+    execFile(process.platform === "darwin" ? "open" : "xdg-open", [url], (e) => {
+      message = e ? `open ${url}` : `opened ${box.name}'s desktop in your browser`
+    })
+  })
 }
 
 function fireAt(id: string, then: () => void) {
-  firedAt = clock
   shots.push({ id, t0: clock, hit: then })
 }
 
@@ -861,6 +975,19 @@ function keys(key: Key) {
     pick(list[(i + by + list.length) % Math.max(1, list.length)])
   }
   const is = (...names: string[]) => names.some((n) => matchesShortcut(key, n))
+  if (key.text === "?") return (panel = panel === "help" ? null : "help"), true
+  if (panel === "events" && is("up", "k")) return scrollBack++, true
+  if (panel === "events" && is("down", "j")) return (scrollBack = Math.max(0, scrollBack - 1)), true
+  if (panel && !is("ctrl+c", "q")) {
+    // Any key closes the box; e and i switch to theirs if it wasn't the one open.
+    const was = panel
+    panel = null
+    if (is("e") && was !== "events") return (panel = "events"), (scrollBack = 0), true
+    if (is("i") && was !== "details") return (panel = "details"), true
+    return true
+  }
+  if (is("e")) return (panel = "events"), (scrollBack = 0), true
+  if (is("i")) return (panel = "details"), true
   if (is("q", "ctrl+c")) {
     follower?.kill()
     process.exit(0)
@@ -877,7 +1004,7 @@ function keys(key: Key) {
   const deep = regionOf(box.state) === "deep"
   if (is("enter", "d")) {
     if (box.state !== "running" && box.state !== "idle") message = `${box.name} is ${deep ? "in the graveyard" : box.state}; press r to raise it first`
-    else run(`opening desktop of ${box.name}`, ["desktop", box.id])
+    else openDesktop(box)
     return true
   }
   if (is("r")) {
